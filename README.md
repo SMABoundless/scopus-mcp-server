@@ -16,7 +16,7 @@ Built with [FastMCP](https://github.com/modelcontextprotocol/python-sdk).
 | `scopus_export_ris` | Export the last results as RIS (for Zotero, EndNote, etc.); abstracts only if you ask |
 | `scopus_export_bibtex` | Export the last results as BibTeX |
 
-Searches return up to 25 results per call; use `start` to page further (Scopus allows paging through the first 5,000 results). Brief rate limiting from Elsevier is retried automatically, and an exhausted weekly quota is reported with its reset time.
+Searches return up to 25 results per call; use `start` to page further (Scopus allows paging through the first 5,000 results). Brief rate limiting from Elsevier is retried automatically, and an exhausted weekly quota is reported with its reset time. Exports cover the most recent search only; if that search failed, there is nothing to export.
 
 ## Setup
 

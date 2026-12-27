@@ -11,8 +11,9 @@ import os
 import re
 import unicodedata
 from datetime import date, datetime, timezone
+from importlib.metadata import PackageNotFoundError, version
 from urllib.parse import quote
-from typing import Optional
+from typing import Literal, Optional
 
 import httpx
 
@@ -32,6 +33,8 @@ MAX_RESULTS = 25
 # Scopus Search API only returns the first 5,000 results without cursor paging.
 MAX_OFFSET = 5000
 
+REQUEST_TIMEOUT = 30  # seconds
+
 THROTTLE_RETRIES = 2
 THROTTLE_BACKOFF = 1.0  # seconds; doubles each retry
 
@@ -45,13 +48,36 @@ SEARCH_FIELDS = (
     "subtype,subtypeDescription,prism:isbn,prism:issn"
 )
 
+SearchType = Literal[
+    "keyword", "title", "author", "affiliation", "doi", "indexed_keyword", "advanced"
+]
+SortOrder = Literal["relevance", "date", "citations"]
+
 SORT_OPTIONS = {
     "relevance": "relevancy",
     "date": "-coverDate",
     "citations": "-citedby-count",
 }
 
-mcp = MCPServer("Scopus")
+
+def _server_version() -> str:
+    try:
+        return version("scopus-mcp-server")
+    except PackageNotFoundError:  # run from a source checkout
+        return "unknown"
+
+
+def _create_server() -> MCPServer:
+    try:
+        return MCPServer("Scopus", version=_server_version())
+    except TypeError:
+        # SDK 1.x takes no version and would report its own as the server's.
+        server = MCPServer("Scopus")
+        server._mcp_server.version = _server_version()
+        return server
+
+
+mcp = _create_server()
 
 
 class MissingAPIKeyError(RuntimeError):
@@ -92,7 +118,7 @@ async def _get(path: str, params: Optional[dict] = None) -> dict:
     inst_token = os.environ.get("SCOPUS_INST_TOKEN", "").strip()
     if inst_token:
         headers["X-ELS-Insttoken"] = inst_token
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
         for attempt in range(THROTTLE_RETRIES + 1):
             resp = await client.get(f"{BASE_URL}{path}", headers=headers, params=params or {})
             _record_quota(resp, path)
@@ -134,9 +160,39 @@ def _is_entitlement_error(e: httpx.HTTPStatusError) -> bool:
     return e.response.status_code in (401, 403)
 
 
+def _is_unusable_id_error(e: Exception) -> bool:
+    """True if the request itself was at fault, not the key, quota or network."""
+    return isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (400, 404)
+
+
+def _access_error_message(resp: httpx.Response) -> str:
+    """Explain a 401 or 403, using Elsevier's own reason when it gives one."""
+    try:
+        body = resp.json()
+        error = body.get("error-response") or {}
+        status = (body.get("service-error") or {}).get("status") or {}
+        code = error.get("error-code") or status.get("statusCode") or ""
+        reason = error.get("error-message") or status.get("statusText") or ""
+    except (ValueError, AttributeError):  # not JSON, or not the usual shape
+        code = reason = ""
+    if code == "APIKEY_INVALID":
+        return "Scopus does not recognize this API key. Check SCOPUS_API_KEY."
+    message = f"Scopus refused this request (HTTP {resp.status_code})"
+    if reason:
+        message += f": {reason.rstrip('.')}"
+    return message + (
+        ". This may need institutional access: try on campus or VPN, "
+        "or set SCOPUS_INST_TOKEN."
+    )
+
+
 def _error_message(e: Exception) -> str:
     if isinstance(e, MissingAPIKeyError):
         return f"Error: {e}"
+    if isinstance(e, httpx.TimeoutException):
+        return f"Scopus did not respond within {REQUEST_TIMEOUT} seconds. Try again shortly."
+    if isinstance(e, httpx.TransportError):
+        return f"Could not reach Scopus ({str(e) or type(e).__name__}). Check the network connection."
     if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 429:
         if _is_quota_exhausted(e.response):
             reset = _format_reset(e.response.headers.get("X-RateLimit-Reset"))
@@ -146,11 +202,13 @@ def _error_message(e: Exception) -> str:
             )
         return "Scopus API is rate-limiting requests (too many per second). Try again shortly."
     if isinstance(e, httpx.HTTPStatusError):
+        if _is_entitlement_error(e):
+            return _access_error_message(e.response)
         body = e.response.text
         if len(body) > 500:
             body = body[:500] + "…"
         return f"Scopus API error: {e.response.status_code} — {body}"
-    return f"Error: {e}"
+    return f"Error: {str(e) or type(e).__name__}"
 
 
 def _as_list(value) -> list:
@@ -178,6 +236,54 @@ def _author_names(entry: dict) -> list:
 def _format_authors(entry: dict) -> str:
     names = _author_names(entry)
     return "; ".join(names) if names else "Unknown"
+
+
+# "Van der Berg J.A.": everything before the closing initials is the last name.
+_NAME_THEN_INITIALS = re.compile(r"([^,]+?)\s+((?:-?[^\W\d_]{1,2}\.)+)")
+
+
+def _invert_name(name: str) -> str:
+    """Turn Scopus's "Smith J." into "Smith, J."; leave other names alone."""
+    name = name.strip()
+    match = _NAME_THEN_INITIALS.fullmatch(name)
+    return f"{match[1]}, {match[2]}" if match else name
+
+
+def _citation_names(entry: dict) -> list:
+    """Author names as "Last, First", the form RIS and BibTeX need.
+
+    Without the comma, BibTeX reads the initials as the last name.
+    """
+    names = []
+    for a in _as_list(entry.get("author")):
+        surname = (a.get("surname") or "").strip()
+        given = (a.get("given-name") or a.get("initials") or "").strip()
+        if surname:
+            names.append(f"{surname}, {given}" if given else surname)
+        else:
+            names.append(_invert_name(a.get("authname") or ""))
+    names = [n for n in names if n] or [_invert_name(entry.get("dc:creator") or "")]
+    return [_plain_text(n) for n in names if n]
+
+
+# Formatting tags Scopus puts in titles and abstracts, e.g. CO<inf>2</inf>.
+# Only known tags, so that text such as "p<0.05" is left alone.
+_MARKUP = re.compile(r"</?(?:inf|sup|sub|i|b|u|em|strong)\s*/?>", re.IGNORECASE)
+
+
+def _plain_text(text: str) -> str:
+    """Drop formatting tags and line breaks, which would corrupt an export."""
+    return " ".join(_MARKUP.sub("", str(text)).split())
+
+
+def _first_isbn(entry: dict) -> str:
+    """Scopus sends ISBNs as [{"$": "[9780323443975, 9780323444903]"}]."""
+    value = entry.get("prism:isbn") or []
+    if isinstance(value, str):
+        value = [value]
+    text = " ".join(str(v.get("$", "") if isinstance(v, dict) else v) for v in _as_list(value))
+    match = re.search(r"\d[\d-]{8,15}[\dXx]", text)
+    return match[0] if match else ""
 
 
 def _split_pages(page_range: str) -> tuple:
@@ -265,13 +371,13 @@ def _entries_to_ris(entries: list, include_abstracts: bool = False) -> str:
     for e in _valid_entries(entries):
         ris_type, _ = _doc_types(e)
         lines = [f"TY  - {ris_type}"]
-        for name in _author_names(e):
+        for name in _citation_names(e):
             lines.append(f"AU  - {name}")
         if e.get("dc:title"):
-            lines.append(f"TI  - {e['dc:title']}")
+            lines.append(f"TI  - {_plain_text(e['dc:title'])}")
         if e.get("prism:publicationName"):
             tag = "JO" if ris_type == "JOUR" else "T2"
-            lines.append(f"{tag}  - {e['prism:publicationName']}")
+            lines.append(f"{tag}  - {_plain_text(e['prism:publicationName'])}")
         if e.get("prism:volume"):
             lines.append(f"VL  - {e['prism:volume']}")
         if e.get("prism:issueIdentifier"):
@@ -286,14 +392,11 @@ def _entries_to_ris(entries: list, include_abstracts: bool = False) -> str:
             lines.append(f"PY  - {year}")
         if e.get("prism:doi"):
             lines.append(f"DO  - {e['prism:doi']}")
-        isbn = e.get("prism:isbn")
-        if isinstance(isbn, list):
-            isbn = isbn[0].get("$", "") if isbn and isinstance(isbn[0], dict) else ""
-        issn = e.get("prism:issn")
-        if isbn or issn:
-            lines.append(f"SN  - {isbn or issn}")
+        serial = _first_isbn(e) or e.get("prism:issn")
+        if serial:
+            lines.append(f"SN  - {serial}")
         if include_abstracts and e.get("dc:description"):
-            lines.append(f"AB  - {e['dc:description']}")
+            lines.append(f"AB  - {_plain_text(e['dc:description'])}")
         if e.get("eid"):
             lines.append(f"AN  - {e['eid']}")
         lines.append("ER  - ")
@@ -317,6 +420,12 @@ _BIBTEX_ESCAPES = {
 
 def _bibtex_escape(text: str) -> str:
     return "".join(_BIBTEX_ESCAPES.get(c, c) for c in text)
+
+
+def _bibtex_author(name: str) -> str:
+    """Escape a name; braces keep one without a comma from being split up."""
+    escaped = _bibtex_escape(name)
+    return escaped if "," in name else f"{{{escaped}}}"
 
 
 def _ascii_slug(text: str) -> str:
@@ -344,16 +453,16 @@ def _entries_to_bibtex(entries: list) -> str:
         _, bib_type = _doc_types(e)
         key = _bibtex_key(e, used_keys)
         year = (e.get("prism:coverDate") or "")[:4]
-        authors = " and ".join(_author_names(e))
+        authors = " and ".join(_bibtex_author(n) for n in _citation_names(e))
 
         fields = []
         if e.get("dc:title"):
-            fields.append(("title", e["dc:title"]))
+            fields.append(("title", _plain_text(e["dc:title"])))
         if authors:
             fields.append(("author", authors))
         venue = e.get("prism:publicationName")
         if venue and bib_type != "book":
-            fields.append(("journal" if bib_type == "article" else "booktitle", venue))
+            fields.append(("journal" if bib_type == "article" else "booktitle", _plain_text(venue)))
         if year:
             fields.append(("year", year))
         if e.get("prism:volume"):
@@ -368,14 +477,15 @@ def _entries_to_bibtex(entries: list) -> str:
 
         lines = [f"@{bib_type}{{{key},"]
         for name, value in fields:
-            value = value if name == "doi" else _bibtex_escape(str(value))
+            if name not in ("doi", "author"):  # authors are already escaped
+                value = _bibtex_escape(str(value))
             lines.append(f"  {name} = {{{value}}},")
         lines.append("}")
         records.append("\n".join(lines))
     return "\n\n".join(records)
 
 
-def _build_query(query: str, search_type: str) -> str:
+def _build_query(query: str, search_type: SearchType) -> str:
     type_map = {
         "keyword": "TITLE-ABS-KEY({})",
         "title": "TITLE({})",
@@ -385,8 +495,7 @@ def _build_query(query: str, search_type: str) -> str:
         "indexed_keyword": "KEY({})",
         "advanced": "{}",
     }
-    template = type_map.get(search_type, type_map["keyword"])
-    return template.format(query)
+    return type_map[search_type].format(query)
 
 
 async def _search(params: dict, count: int, start: int = 0) -> tuple:
@@ -451,11 +560,11 @@ _last_results: list = []
 @mcp.tool()
 async def scopus_search(
     query: str,
-    search_type: str = "keyword",
+    search_type: SearchType = "keyword",
     year_from: Optional[str] = None,
     year_to: Optional[str] = None,
     count: int = 25,
-    sort: str = "relevance",
+    sort: SortOrder = "relevance",
     start: int = 0,
 ) -> str:
     """
@@ -473,11 +582,12 @@ async def scopus_search(
         start: Offset of the first result, for paging (e.g. 25 for the second page)
     """
     global _last_results
+    _last_results = []  # so a failed search can't leave older results to export
 
     scopus_query = _build_query(query, search_type)
     params = {
         "query": scopus_query,
-        "sort": SORT_OPTIONS.get(sort, SORT_OPTIONS["relevance"]),
+        "sort": SORT_OPTIONS[sort],
         "field": SEARCH_FIELDS,
     }
     date_range = _date_range(year_from, year_to)
@@ -603,6 +713,10 @@ def _parse_author_metrics(data: dict) -> dict:
     return metrics
 
 
+# Single-author requests sent at a time when a batch lookup fails.
+METRICS_FALLBACK_BATCH = 3
+
+
 async def _author_metrics(author_ids: list) -> tuple:
     """Fetch h-index and citation counts for up to 25 author IDs.
 
@@ -622,9 +736,12 @@ async def _author_metrics(author_ids: list) -> tuple:
         if metrics:
             return metrics, ""
     except Exception as e:
+        if not _is_unusable_id_error(e):
+            # Asking again per author would fail the same way and use up quota.
+            return {}, _metrics_note(e)
         error = e
 
-    # Fall back to one request per author.
+    # One bad ID can fail the whole batch, so ask for each author separately.
     async def one(aid):
         try:
             return _parse_author_metrics(
@@ -634,25 +751,28 @@ async def _author_metrics(author_ids: list) -> tuple:
             return {}, e
 
     metrics = {}
-    for found, err in await asyncio.gather(*(one(a) for a in ids)):
-        metrics.update(found)
-        error = error or err
-    if metrics:
-        return metrics, ""
-    if isinstance(error, httpx.HTTPStatusError):
-        code = error.response.status_code
-        if code in (401, 403):
-            reason = (
-                f"the Author Retrieval API refused this key (HTTP {code}). "
-                "It may need institutional access: try on campus or VPN, or set SCOPUS_INST_TOKEN"
-            )
-        else:
-            reason = f"the Author Retrieval API returned HTTP {code}"
-    elif error is not None:
-        reason = f"the Author Retrieval API request failed ({error})"
+    for i in range(0, len(ids), METRICS_FALLBACK_BATCH):
+        batch = ids[i:i + METRICS_FALLBACK_BATCH]
+        results = await asyncio.gather(*(one(a) for a in batch))
+        for found, _ in results:
+            metrics.update(found)
+        for _, err in results:
+            if err and not _is_unusable_id_error(err):
+                return metrics, _metrics_note(err, partial=bool(metrics))
+            error = error or err
+    return metrics, "" if metrics else _metrics_note(error)
+
+
+def _metrics_note(error: Optional[Exception], partial: bool = False) -> str:
+    """Explain why author metrics are missing."""
+    if error is None:
+        reason = "the Author Retrieval API returned no metrics."
+    elif isinstance(error, httpx.HTTPStatusError) and _is_unusable_id_error(error):
+        reason = f"the Author Retrieval API returned HTTP {error.response.status_code}."
     else:
-        reason = "the Author Retrieval API returned no metrics"
-    return {}, f"Note: h-index and citation counts are unavailable: {reason}.\n"
+        reason = _error_message(error)
+    scope = " for some authors" if partial else ""
+    return f"Note: h-index and citation counts are unavailable{scope}: {reason}\n"
 
 
 @mcp.tool()
@@ -756,6 +876,7 @@ async def scopus_author_papers(
         start: Offset of the first result, for paging (e.g. 25 for the second page)
     """
     global _last_results
+    _last_results = []  # so a failed search can't leave older results to export
 
     params = {
         "query": f"AU-ID({author_id.strip()})",

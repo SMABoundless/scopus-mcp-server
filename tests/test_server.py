@@ -1,5 +1,7 @@
 """Offline tests for the Scopus MCP server (HTTP is mocked with respx)."""
 
+from importlib.metadata import version
+
 import httpx
 import pytest
 import respx
@@ -40,7 +42,6 @@ def entry(**kw):
 def test_keyword_search_covers_title_abstract_keywords():
     assert s._build_query("deep learning", "keyword") == "TITLE-ABS-KEY(deep learning)"
     assert s._build_query("x", "indexed_keyword") == "KEY(x)"
-    assert s._build_query("x", "bogus") == "TITLE-ABS-KEY(x)"
     assert s._build_query("AU-ID(1)", "advanced") == "AU-ID(1)"
 
 
@@ -58,7 +59,7 @@ def test_ris_types_pages_and_authors():
     ris = s._entries_to_ris([entry(), entry(subtype="cp", **{"prism:pageRange": "5"})])
     first, second = ris.split("\n\n")
     assert "TY  - JOUR" in first
-    assert "AU  - Smith J.\nAU  - Doe A." in first
+    assert "AU  - Smith, J.\nAU  - Doe, A." in first
     assert "SP  - 100\nEP  - 110" in first
     assert "TY  - CPAPER" in second
     assert "T2  - Journal of Things" in second
@@ -80,7 +81,7 @@ async def test_export_ris_tool_abstract_flag():
 def test_ris_falls_back_to_creator():
     e = entry(**{"dc:creator": "Solo B."})
     del e["author"]
-    assert "AU  - Solo B." in s._entries_to_ris([e])
+    assert "AU  - Solo, B." in s._entries_to_ris([e])
 
 
 def test_bibtex_unique_keys_escaping_and_types():
@@ -96,6 +97,66 @@ def test_bibtex_unique_keys_escaping_and_types():
     assert "pages = {100--110}," in bib
     assert "booktitle = {Journal of Things}," in bib
     assert "doi = {10.1000/xyz}," in bib
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("Kar S.", "Kar, S."),
+    ("van der Berg J.A.", "van der Berg, J.A."),
+    ("Dupont J.-P.", "Dupont, J.-P."),
+    ("Ivanov Yu.", "Ivanov, Yu."),
+    ("Zauška ", "Zauška"),
+    ("Smith, J.", "Smith, J."),
+    ("WHO Collaboration", "WHO Collaboration"),
+    ("Acme Inc.", "Acme Inc."),
+])
+def test_invert_name(raw, expected):
+    assert s._invert_name(raw) == expected
+
+
+def test_exports_use_last_name_first():
+    e = entry(author=[
+        {"authname": "Lecun Y.", "surname": "Lecun", "given-name": "Yann", "initials": "Y."},
+        {"authname": "Berg J.", "surname": "van der Berg", "given-name": None, "initials": "J."},
+        {"authname": "Zauška ", "surname": "Zauška", "given-name": None, "initials": None},
+        {"authname": "Food & Drug Agency"},
+    ])
+    ris = s._entries_to_ris([e])
+    assert "AU  - Lecun, Yann\nAU  - van der Berg, J.\nAU  - Zauška\nAU  - Food & Drug Agency" in ris
+    # Braces stop BibTeX splitting a name that has no comma
+    assert (r"author = {Lecun, Yann and van der Berg, J. and {Zauška} and {Food \& Drug Agency}},"
+            in s._entries_to_bibtex([e]))
+
+
+@pytest.mark.parametrize("isbn,expected", [
+    ([{"@_fa": "true", "$": "[9780323443975, 9780323444903]"}], "9780323443975"),
+    ([{"@_fa": "true", "$": "[9780323443975]"}], "9780323443975"),
+    ([{"$": "080442957X"}], "080442957X"),
+    ("978-0-323-44397-5", "978-0-323-44397-5"),
+    ([], ""),
+    (None, ""),
+])
+def test_first_isbn(isbn, expected):
+    assert s._first_isbn({"prism:isbn": isbn}) == expected
+
+
+def test_ris_serial_number_is_a_bare_isbn_or_issn():
+    book = entry(subtype="bk", **{
+        "prism:isbn": [{"@_fa": "true", "$": "[9780323443975, 9780323444903]"}],
+        "prism:issn": "12345678"})
+    assert "SN  - 9780323443975\n" in s._entries_to_ris([book])
+    assert "SN  - 12345678\n" in s._entries_to_ris([entry(**{"prism:issn": "12345678"})])
+
+
+def test_exports_drop_formatting_tags_and_line_breaks():
+    e = entry(**{
+        "dc:title": "CO<inf>2</inf> and Ca<sup>2+</sup> when p<0.05 and n>3",
+        "dc:description": "Line one.\nER  - \nLine <inf>two</inf>.",
+    })
+    ris = s._entries_to_ris([e], include_abstracts=True)
+    assert "TI  - CO2 and Ca2+ when p<0.05 and n>3\n" in ris
+    assert "AB  - Line one. ER - Line two.\n" in ris
+    assert ris.count("\nER  - ") == 1
+    assert "title = {CO2 and Ca2+ when p<0.05 and n>3}," in s._entries_to_bibtex([e])
 
 
 def test_error_entries_are_skipped():
@@ -217,6 +278,43 @@ async def test_author_metrics_failure_is_explained():
 
 
 @respx.mock
+@pytest.mark.parametrize("response,requests,reason", [
+    (httpx.Response(401), 1, "HTTP 401"),
+    (httpx.Response(429, headers={"X-ELS-Status": "QUOTA_EXCEEDED"}), 1, "quota exhausted"),
+    (httpx.Response(429), 1 + s.THROTTLE_RETRIES, "too many per second"),
+    (httpx.Response(503), 1, "503"),
+])
+async def test_refused_metrics_are_not_retried_per_author(monkeypatch, response, requests, reason):
+    monkeypatch.setattr(s, "THROTTLE_BACKOFF", 0)
+    respx.get(f"{BASE}/content/search/author").mock(
+        return_value=httpx.Response(200, json=author_search_payload(*map(str, range(25)))))
+    route = respx.route(path__startswith="/content/author").mock(return_value=response)
+    out = await s.scopus_author("Smith")
+    assert route.call_count == requests
+    assert "unavailable: " in out and reason in out
+    assert "Author ID: 24" in out
+
+
+@respx.mock
+async def test_metrics_fallback_stops_when_refused_but_keeps_what_it_has():
+    respx.get(f"{BASE}/content/search/author").mock(
+        return_value=httpx.Response(200, json=author_search_payload(*map(str, range(25)))))
+    respx.get(f"{BASE}/content/author").mock(return_value=httpx.Response(400))
+    single = respx.route(path__startswith="/content/author/author_id/")
+
+    def handler(request):
+        aid = request.url.path.rsplit("/", 1)[1]
+        if aid == "2":
+            return httpx.Response(200, json={"author-retrieval-response": [metrics_record(aid, 9)]})
+        return httpx.Response(403)
+    single.mock(side_effect=handler)
+    out = await s.scopus_author("Smith")
+    assert single.call_count == s.METRICS_FALLBACK_BATCH
+    assert "h-index: 9" in out
+    assert "unavailable for some authors" in out
+
+
+@respx.mock
 async def test_author_search_first_name_paging_and_total():
     route = respx.get(f"{BASE}/content/search/author").mock(
         return_value=httpx.Response(200, json=author_search_payload(*map(str, range(25)), total=80)))
@@ -324,3 +422,61 @@ async def test_quota_tool_reports_last_headers(monkeypatch):
     await s.scopus_search("cats")
     out = await s.scopus_quota()
     assert "Scopus Search: 19990 of 20000 requests left, resets 2027-01-15 08:00 UTC" in out
+
+
+# ── Errors, options and server details ─────────────────────────────────────
+
+@respx.mock
+@pytest.mark.parametrize("tool,args", [
+    ("scopus_search", ("dogs",)),
+    ("scopus_author_papers", ("42",)),
+])
+async def test_failed_search_leaves_nothing_to_export(tool, args):
+    s._last_results = [entry()]
+    respx.get(f"{BASE}/content/search/scopus").mock(return_value=httpx.Response(400))
+    assert "400" in await getattr(s, tool)(*args)
+    assert await s.scopus_export_ris() == "No results to export. Run a search first."
+    assert await s.scopus_export_bibtex() == "No results to export. Run a search first."
+
+
+@respx.mock
+@pytest.mark.parametrize("error,expected", [
+    (httpx.ReadTimeout(""), "did not respond within 30 seconds"),
+    (httpx.ConnectError(""), "Could not reach Scopus (ConnectError)"),
+])
+async def test_network_errors_are_explained(error, expected):
+    respx.get(f"{BASE}/content/search/scopus").mock(side_effect=error)
+    assert expected in await s.scopus_search("cats")
+
+
+@respx.mock
+@pytest.mark.parametrize("response,expected", [
+    (httpx.Response(401, json={"service-error": {"status": {
+        "statusCode": "AUTHORIZATION_ERROR", "statusText": "Not authorized to access the view"}}}),
+     "(HTTP 401): Not authorized to access the view. This may need institutional access"),
+    (httpx.Response(401, json={"error-response": {
+        "error-code": "APIKEY_INVALID", "error-message": "The provided apiKey is invalid."}}),
+     "does not recognize this API key"),
+    (httpx.Response(403, text="<html>"), "(HTTP 403). This may need institutional access"),
+    (httpx.Response(403, json=["odd"]), "(HTTP 403). This may need institutional access"),
+])
+async def test_access_errors_are_explained(response, expected):
+    respx.route(path__startswith="/content/abstract/").mock(return_value=response)
+    assert expected in await s.scopus_abstract("123")
+
+
+@respx.mock
+@pytest.mark.parametrize("option", [{"search_type": "titel"}, {"sort": "newest"}])
+async def test_unknown_options_are_refused(option):
+    route = respx.get(f"{BASE}/content/search/scopus")
+    try:
+        message = str(await s.mcp.call_tool("scopus_search", {"query": "cats", **option}))
+    except Exception as e:  # both SDK lines raise when called directly
+        message = str(e)
+    assert next(iter(option)) in message and "Input should be" in message
+    assert not route.called
+
+
+def test_server_reports_its_own_version():
+    server = getattr(s.mcp, "_lowlevel_server", None) or s.mcp._mcp_server
+    assert server.version == version("scopus-mcp-server")
