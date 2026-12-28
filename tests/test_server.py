@@ -113,6 +113,38 @@ def test_invert_name(raw, expected):
     assert s._invert_name(raw) == expected
 
 
+def braces_pair_up(text):
+    """BibTeX's own count: every brace, whatever stands before it."""
+    depth = 0
+    for c in text:
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
+
+
+def test_a_brace_without_its_partner_cannot_break_the_bibtex_file():
+    # BibTeX counts braces even after a backslash, so "\{" alone left the field open
+    for text, written in (
+        ("evidence {Ministry, 2004) shows", r"evidence \textbraceleft{}Ministry, 2004) shows"),
+        ("a } b", r"a \textbraceright{} b"),
+        ("a } b { c", r"a \textbraceright{} b \textbraceleft{} c"),
+        ("{a {b} c", r"\textbraceleft{}a \{b\} c"),
+        ("a {b} c", r"a \{b\} c"),
+    ):
+        assert s._bibtex_escape(text) == written
+    bib = s._entries_to_bibtex([
+        entry(**{"dc:title": "What the evidence {Ministry, 2004) shows"}),
+        entry(**{"dc:title": "The next one", "eid": "2-s2.0-2"}),
+    ])
+    assert r"title = {What the evidence \textbraceleft{}Ministry, 2004) shows}," in bib
+    assert braces_pair_up(bib), "every brace in the file has its partner"
+    assert bib.count("\n@") == 1
+
+
 def test_exports_use_last_name_first():
     e = entry(author=[
         {"authname": "Lecun Y.", "surname": "Lecun", "given-name": "Yann", "initials": "Y."},
