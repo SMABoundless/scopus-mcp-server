@@ -450,6 +450,19 @@ def _bibtex_escape(text: str) -> str:
     return "".join(_LONE_BRACES[c] if i in lone else _BIBTEX_ESCAPES.get(c, c) for i, c in enumerate(text))
 
 
+def _bibtex_verbatim(text: str) -> str:
+    """A DOI or an address for a BibTeX field.
+
+    LaTeX packages read these fields as they stand, so nothing in them is
+    escaped. BibTeX still counts their braces, though, and one with no partner
+    would leave the field open or close it early. Such a brace is written as
+    %7B or %7D, the way a web address writes a brace, so a link made from the
+    field still leads to the same place.
+    """
+    lone = _lone_braces(text)
+    return "".join(("%7B" if c == "{" else "%7D") if i in lone else c for i, c in enumerate(text))
+
+
 def _bibtex_author(name: str) -> str:
     """Escape a name; braces keep one without a comma from being split up."""
     escaped = _bibtex_escape(name)
@@ -505,7 +518,9 @@ def _entries_to_bibtex(entries: list) -> str:
 
         lines = [f"@{bib_type}{{{key},"]
         for name, value in fields:
-            if name not in ("doi", "author"):  # authors are already escaped
+            if name == "doi":  # not escaped: LaTeX packages read a DOI as it stands
+                value = _bibtex_verbatim(str(value))
+            elif name != "author":  # authors are already escaped
                 value = _bibtex_escape(str(value))
             lines.append(f"  {name} = {{{value}}},")
         lines.append("}")
