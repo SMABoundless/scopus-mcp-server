@@ -145,6 +145,19 @@ def test_a_brace_without_its_partner_cannot_break_the_bibtex_file():
     assert bib.count("\n@") == 1
 
 
+def test_a_doi_is_written_as_it_stands_except_a_brace_without_its_partner():
+    # LaTeX packages read a DOI as it is, so "_" and "%" must not gain a backslash
+    assert s._bibtex_verbatim("10.1007/978-3-030-12345-6_7") == "10.1007/978-3-030-12345-6_7"
+    assert s._bibtex_verbatim("10.1000/a{b}c") == "10.1000/a{b}c"
+    # BibTeX counts the braces all the same; one with no partner is written the way a web address writes it
+    assert s._bibtex_verbatim("10.1000/a{b") == "10.1000/a%7Bb"
+    assert s._bibtex_verbatim("10.1000/a}b{c") == "10.1000/a%7Db%7Bc"
+    bib = s._entries_to_bibtex([entry(**{"prism:doi": "10.1000/a{b_c"}), entry(**{"prism:doi": "10.1000/next_one", "eid": "2-s2.0-2"})])
+    assert "  doi = {10.1000/a%7Bb_c}," in bib
+    assert "  doi = {10.1000/next_one}," in bib
+    assert braces_pair_up(bib), "every brace in the file has its partner"
+
+
 def test_exports_use_last_name_first():
     e = entry(author=[
         {"authname": "Lecun Y.", "surname": "Lecun", "given-name": "Yann", "initials": "Y."},
