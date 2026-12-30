@@ -511,6 +511,57 @@ async def test_access_errors_are_explained(response, expected):
 
 
 @respx.mock
+@pytest.mark.parametrize("answer", [
+    {"text": "<html>Please sign in</html>"},
+    {"text": ""},
+    {"text": '{"search-results": {'},
+    {"json": []},
+    {"json": {}},
+    {"json": {"search-results": None, "abstracts-retrieval-response": None}},
+])
+@pytest.mark.parametrize("tool,args", [
+    ("scopus_search", ("cats",)),
+    ("scopus_abstract", ("123",)),
+    ("scopus_author", ("Smith",)),
+    ("scopus_author_papers", ("123",)),
+])
+async def test_an_unreadable_answer_is_not_no_results(tool, args, answer):
+    respx.route(host="api.elsevier.com").mock(return_value=httpx.Response(200, **answer))
+    text = await getattr(s, tool)(*args)
+    assert text.startswith("Scopus sent an answer that could not be read. Try again shortly.")
+
+
+@respx.mock
+async def test_unreadable_metrics_do_not_hide_the_authors():
+    respx.get(f"{BASE}/content/search/author").mock(return_value=httpx.Response(200, json={
+        "search-results": {"opensearch:totalResults": "1", "entry": [
+            {"dc:identifier": "AUTHOR_ID:1", "preferred-name": {"surname": "Smith", "given-name": "Jane"}}]}}))
+    respx.get(f"{BASE}/content/author").mock(return_value=httpx.Response(200, text="<html>"))
+    text = await s.scopus_author("Smith")
+    assert "1. Smith, Jane" in text
+    assert "citation counts are unavailable: Scopus sent an answer that could not be read." in text
+
+
+@respx.mock
+async def test_an_empty_result_is_still_no_results():
+    respx.get(f"{BASE}/content/search/scopus").mock(return_value=httpx.Response(200, json={
+        "search-results": {"opensearch:totalResults": "0", "entry": [{"error": "Result set was empty"}]}}))
+    assert "0 total results, none on this page" in await s.scopus_search("zzzz")
+
+
+@respx.mock
+@pytest.mark.parametrize("response,expected", [
+    (httpx.Response(503, text="<html>Down</html>"),
+     "Scopus had a problem of its own (HTTP 503). Try again shortly."),
+    (httpx.Response(400, text="<html>Bad request</html>"), "Scopus API error: HTTP 400."),
+    (httpx.Response(400, text="Error translating query"), "Scopus API error: 400 — Error translating query"),
+])
+async def test_other_http_errors_are_explained_without_a_web_page(response, expected):
+    respx.get(f"{BASE}/content/search/scopus").mock(return_value=response)
+    assert await s.scopus_search("cats") == expected
+
+
+@respx.mock
 @pytest.mark.parametrize("option", [{"search_type": "titel"}, {"sort": "newest"}])
 async def test_unknown_options_are_refused(option):
     route = respx.get(f"{BASE}/content/search/scopus")
