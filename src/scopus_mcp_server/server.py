@@ -84,6 +84,10 @@ class MissingAPIKeyError(RuntimeError):
     pass
 
 
+class UnreadableAnswerError(RuntimeError):
+    """Scopus reported success, but did not send the JSON its API promises."""
+
+
 # ── Helpers ────────────────────────────────────────────────────────────────
 
 def _api_key() -> str:
@@ -127,8 +131,25 @@ async def _get(path: str, params: Optional[dict] = None) -> dict:
                 await asyncio.sleep(THROTTLE_BACKOFF * (2 ** attempt))
                 continue
             resp.raise_for_status()
-            return resp.json()
+            try:
+                data = resp.json()
+            except ValueError as e:
+                raise UnreadableAnswerError from e
+            if not isinstance(data, dict):
+                raise UnreadableAnswerError
+            return data
     raise RuntimeError("unreachable")
+
+
+def _part(data: dict, name: str) -> dict:
+    """The named part of an answer, which Scopus sends even when it is empty.
+
+    Without this check, an answer that lacks it would read as no results.
+    """
+    part = data.get(name)
+    if not isinstance(part, dict):
+        raise UnreadableAnswerError
+    return part
 
 
 def _record_quota(resp: httpx.Response, path: str) -> None:
@@ -189,6 +210,12 @@ def _access_error_message(resp: httpx.Response) -> str:
 def _error_message(e: Exception) -> str:
     if isinstance(e, MissingAPIKeyError):
         return f"Error: {e}"
+    if isinstance(e, UnreadableAnswerError):
+        return (
+            "Scopus sent an answer that could not be read. Try again shortly. "
+            "If you use a VPN or proxy, check that it is signed in: its login page "
+            "can arrive in place of the answer."
+        )
     if isinstance(e, httpx.TimeoutException):
         return f"Scopus did not respond within {REQUEST_TIMEOUT} seconds. Try again shortly."
     if isinstance(e, httpx.TransportError):
@@ -204,10 +231,15 @@ def _error_message(e: Exception) -> str:
     if isinstance(e, httpx.HTTPStatusError):
         if _is_entitlement_error(e):
             return _access_error_message(e.response)
-        body = e.response.text
+        status = e.response.status_code
+        if status >= 500:
+            return f"Scopus had a problem of its own (HTTP {status}). Try again shortly."
+        body = e.response.text.strip()
+        if not body or body.startswith("<"):  # a web page explains nothing here
+            return f"Scopus API error: HTTP {status}."
         if len(body) > 500:
             body = body[:500] + "…"
-        return f"Scopus API error: {e.response.status_code} — {body}"
+        return f"Scopus API error: {status} — {body}"
     return f"Error: {str(e) or type(e).__name__}"
 
 
@@ -555,7 +587,7 @@ async def _search(params: dict, count: int, start: int = 0) -> tuple:
             "/content/search/scopus",
             {**params, "view": "COMPLETE"},
         )
-        return data.get("search-results", {}), "COMPLETE"
+        return _part(data, "search-results"), "COMPLETE"
     except httpx.HTTPStatusError as e:
         if not _is_entitlement_error(e):
             raise
@@ -563,7 +595,7 @@ async def _search(params: dict, count: int, start: int = 0) -> tuple:
         "/content/search/scopus",
         {**params, "view": "STANDARD"},
     )
-    return data.get("search-results", {}), "STANDARD"
+    return _part(data, "search-results"), "STANDARD"
 
 
 def _results_header(label: str, results: dict, entries: list) -> str:
@@ -690,7 +722,7 @@ async def scopus_abstract(identifier: str) -> str:
                 raise
             data = await _get(path, {"view": "META_ABS"})
 
-        resp = data.get("abstracts-retrieval-response", {})
+        resp = _part(data, "abstracts-retrieval-response")
         coredata = resp.get("coredata", {})
 
         title = coredata.get("dc:title", "Unknown")
@@ -851,7 +883,7 @@ async def scopus_author(
             "/content/search/author",
             {"query": query, "count": count, "start": start},
         )
-        results = data.get("search-results", {})
+        results = _part(data, "search-results")
         entries = _valid_entries(results.get("entry", []))
         if not entries:
             return f"No authors found for {query}."
